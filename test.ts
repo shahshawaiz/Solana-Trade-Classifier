@@ -27,6 +27,12 @@ const {
   EXIT_PARTIAL_FRAC,
   findOnChainPosition,
   adoptOnChainPosition,
+  dailyTrendFromCloses,
+  completedDailyCloses,
+  htfAllowsEntry,
+  findKeeperCloseFill,
+  HTF_EMA_LEN,
+  HTF_SLOPE_BARS,
   buildTradesFromJupHistory,
   parseCsv,
   journalRowsFromSeedCsv,
@@ -471,6 +477,66 @@ describe("Orphaned on-chain position recovery", () => {
     assert.strictEqual(adoptOnChainPosition({ ...cliRow, entryPriceUsd: 0 }, { token: "SOL", atr: 1, leverageFallback: 3, nowIso: "", reason: "" }), null);
     const hot = adoptOnChainPosition({ ...cliRow, leverage: 20 }, { token: "SOL", atr: 1, leverageFallback: 3, nowIso: "", reason: "" });
     assert.ok(hot.leverage <= 5);
+  });
+});
+
+describe("Daily-trend filter (htfAllowsEntry)", () => {
+  const it = (global as any).it;
+  const falling = Array.from({ length: 30 }, (_, i) => 120 - i * 1.5); // multi-week downtrend
+  const rising = falling.slice().reverse();
+
+  it("needs HTF_EMA_LEN + HTF_SLOPE_BARS completed days, else fails open", () => {
+    assert.strictEqual(dailyTrendFromCloses(falling.slice(0, HTF_EMA_LEN + HTF_SLOPE_BARS - 1)), null);
+    assert.deepStrictEqual(htfAllowsEntry("LONG", 70, null), { ok: true, why: "no daily data" });
+  });
+
+  it("blocks a counter-trend LONG below a falling daily EMA (the Oct–Nov 2026 losers)", () => {
+    const tr = dailyTrendFromCloses(falling)!;
+    assert.ok(tr.slopePct < 0);
+    assert.strictEqual(htfAllowsEntry("LONG", tr.ema * 0.98, tr).ok, false);
+    assert.strictEqual(htfAllowsEntry("SHORT", tr.ema * 0.98, tr).ok, true); // with-trend short still trades
+  });
+
+  it("passes when only ONE of side / slope disagrees (early trend, pullbacks)", () => {
+    const tr = dailyTrendFromCloses(falling)!;
+    assert.strictEqual(htfAllowsEntry("LONG", tr.ema * 1.01, tr).ok, true); // above a falling EMA
+    const up = dailyTrendFromCloses(rising)!;
+    assert.strictEqual(htfAllowsEntry("LONG", up.ema * 0.99, up).ok, true); // dip under a rising EMA
+    assert.strictEqual(htfAllowsEntry("SHORT", up.ema * 1.02, up).ok, false); // short above a rising EMA
+  });
+
+  it("aggregates only COMPLETED UTC days (never peeks at today)", () => {
+    const day = 86400000, t0 = Date.UTC(2026, 10, 20);
+    const bars = [
+      { date: new Date(t0 + 1 * 3600000), close: 10 }, { date: new Date(t0 + 23 * 3600000), close: 11 },
+      { date: new Date(t0 + day + 3600000), close: 12 }, { date: new Date(t0 + 2 * day + 3600000), close: 99 },
+    ];
+    assert.deepStrictEqual(completedDailyCloses(bars, t0 + 2 * day + 5 * 3600000), [11, 12]);
+  });
+});
+
+describe("Keeper-close detection (findKeeperCloseFill)", () => {
+  const it = (global as any).it;
+  const trade = { side: "LONG", entryTime: "2026-11-26T05:55:08.000Z" };
+  const row = (time: string, side: string, action: string, priceUsd: number) => ({ time, side, action, priceUsd, signature: `s-${time}` });
+
+  it("returns the latest same-side Decrease after entry (the keeper's SL fill)", () => {
+    const f = findKeeperCloseFill(trade, [
+      row("2026-11-26T05:55:10.000Z", "long", "Increase", 70.96),
+      row("2026-11-25T02:15:03.000Z", "short", "Decrease", 68.79), // older, other side
+      row("2026-11-26T15:08:34.000Z", "long", "Decrease", 69.93),
+    ]);
+    assert.ok(f);
+    assert.strictEqual(f!.price, 69.93);
+    assert.strictEqual(f!.time, "2026-11-26T15:08:34.000Z");
+    assert.strictEqual(f!.signature, "s-2026-11-26T15:08:34.000Z");
+  });
+
+  it("ignores Decreases from before this entry, the other side, or none at all", () => {
+    assert.strictEqual(findKeeperCloseFill(trade, [row("2026-11-23T21:43:35.000Z", "long", "Decrease", 72.31)]), null);
+    assert.strictEqual(findKeeperCloseFill(trade, [row("2026-11-26T15:08:34.000Z", "short", "Decrease", 69.93)]), null);
+    assert.strictEqual(findKeeperCloseFill(trade, []), null);
+    assert.strictEqual(findKeeperCloseFill({ side: "LONG", entryTime: "bad" }, [row("2026-11-26T15:08:34.000Z", "long", "Decrease", 69.93)]), null);
   });
 });
 

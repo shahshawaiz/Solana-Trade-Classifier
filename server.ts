@@ -499,6 +499,82 @@ export function regimeAllowsEntry(side: "LONG" | "SHORT", price: number, ema200:
   return { ok: true, why: "aligned" };
 }
 
+// ───────────── Daily (higher-timeframe) trend filter ─────────────
+// The 200-EMA regime filter runs on the live 7-day 1h window, so its "200-EMA" is really a
+// ~1-week mean. Inside a multi-week trend a 1–2 day counter-bounce crosses it and reads as
+// "aligned" — the Oct–Nov 2026 post-mortem: SOL fell 122 → 70 and every LONG opened after Oct 7
+// but one lost (10-28 −3.49%, 11-05 −4.14%, 11-23 −7.08%, 11-26 −4.61%), two of them within
+// ±0.1% of that weekly EMA. This adds the DAILY trend: block an entry only when price is on the
+// wrong side of the daily EMA(HTF_EMA_LEN) AND that EMA slopes against the side over the last
+// HTF_SLOPE_BARS completed days (both disagree — a lone side OR slope disagreement passes, so
+// early-trend entries and pullbacks inside a trend still trade).
+// Validation (live-parity replay, Binance SOLUSDT 1h/15m, wick-triggered stops, fees + borrow):
+// daily EMA10–20 all improved the full Mar–Nov 2026 run (PF 1.01 → 1.11–1.24); EMA14 was the only
+// setting at or above baseline in EVERY window — Mar–May PF 1.13→1.18, Jun–Jul 2.40→3.72,
+// Aug–Sep 0.87→1.00, Oct–Nov 0.49→0.66 — and cut max drawdown −$3.39 → −$1.93 (at $10 collateral).
+// EMA7 was too fast (no effect). Missing daily data → null trend → filter passes (fails open).
+export const HTF_EMA_LEN = Number(process.env.HTF_EMA_LEN) || 14;
+export const HTF_SLOPE_BARS = Number(process.env.HTF_SLOPE_BARS) || 3;
+export interface DailyTrend { ema: number; slopePct: number }
+// dailyCloses must be COMPLETED daily closes only (oldest → newest; drop today's forming bar).
+export function dailyTrendFromCloses(dailyCloses: number[]): DailyTrend | null {
+  const c = (dailyCloses || []).filter((x) => Number.isFinite(x) && x > 0);
+  if (c.length < HTF_EMA_LEN + HTF_SLOPE_BARS) return null;
+  const e = calculateEMA(c, HTF_EMA_LEN);
+  const i = e.length - 1, j = i - HTF_SLOPE_BARS;
+  if (!(e[i] > 0) || !(e[j] > 0)) return null;
+  return { ema: e[i], slopePct: ((e[i] - e[j]) / e[i]) * 100 };
+}
+// Aggregate intraday bars into COMPLETED UTC-day closes strictly before `beforeMs` (the backtest
+// derives the daily trend from its own hourly series, so it can't peek at the current day).
+export function completedDailyCloses(bars: any[], beforeMs: number): number[] {
+  const today = Math.floor(beforeMs / 86400000);
+  const out: number[] = [];
+  let curDay = -1;
+  for (const b of bars || []) {
+    const t = new Date(b.date ?? b.time ?? b.t).getTime();
+    if (!Number.isFinite(t)) continue;
+    const d = Math.floor(t / 86400000);
+    if (d >= today) break;
+    if (d !== curDay) { out.push(Number(b.close)); curDay = d; } else out[out.length - 1] = Number(b.close);
+  }
+  return out;
+}
+export function htfAllowsEntry(side: "LONG" | "SHORT", price: number, trend: DailyTrend | null | undefined): { ok: boolean; why: string } {
+  if (!trend || !(price > 0)) return { ok: true, why: "no daily data" };
+  const against = side === "LONG"
+    ? price < trend.ema && trend.slopePct < 0
+    : price > trend.ema && trend.slopePct > 0;
+  if (against) {
+    return { ok: false, why: `counter daily trend (px $${price.toFixed(2)} ${side === "LONG" ? "<" : ">"} daily EMA${HTF_EMA_LEN} $${trend.ema.toFixed(2)}, ${side === "LONG" ? "falling" : "rising"} ${trend.slopePct.toFixed(2)}%/${HTF_SLOPE_BARS}d)` };
+  }
+  return { ok: true, why: "aligned with daily trend" };
+}
+
+// Keeper-close detection. Every REAL open carries an on-chain TP/SL trigger at the SAME level as
+// the software stop, but Jupiter's keeper fires it on the first WICK through the level while the
+// daemon only samples price every ≥20 min. Before this, the daemon kept "holding" a position that
+// no longer existed: its eventual self-close landed >10 min from the on-chain fill, failed
+// reconciliation and was hidden, and the trade resurfaced only as a reason-less backfilled row
+// ("composite conviction bias … (on-chain verified)" / "Stop-loss limit triggered") — 8 of the
+// 13 Oct–Nov 2026 losses. The loss also never reached consecutiveLosses / lastFailedEntry.
+// Given the tracked trade and recent `jup perps history` rows, returns the keeper's close fill
+// (the latest same-side Decrease after entry) or null if none is visible yet.
+export function findKeeperCloseFill(trade: { side: string; entryTime: string }, historyRows: any[]): { price: number; time: string; signature?: string } | null {
+  const side = String(trade?.side || "").toUpperCase();
+  const entryMs = new Date(trade?.entryTime).getTime();
+  if (!Number.isFinite(entryMs)) return null;
+  let best: any = null;
+  for (const r of historyRows || []) {
+    if (!r || r.action !== "Decrease" || String(r.side || "").toUpperCase() !== side) continue;
+    const t = new Date(r.time).getTime();
+    if (!Number.isFinite(t) || t < entryMs - 60000) continue;
+    if (!best || t > new Date(best.time).getTime()) best = r;
+  }
+  if (!best || !(Number(best.priceUsd) > 0)) return null;
+  return { price: Number(best.priceUsd), time: new Date(best.time).toISOString(), signature: best.signature };
+}
+
 // Minimum daemon sync (check-loop) cadence in minutes. Sub-20m polling re-marked open
 // positions against every wiggle of the tape and, combined with tight ATR stops, produced
 // the ~10–20 min stop-out churn seen on-chain. All frequency inputs (config file, API,
@@ -1964,6 +2040,7 @@ function sanitizeStrategyConfig(jup: JupiterConfig) {
     cooldownMinutes: jup.cooldownMinutes,
     weights: jup.weights,
     useRegimeFilter: jup.useRegimeFilter,
+    useHtfFilter: (jup as any).useHtfFilter !== false,
     minReversalProfitPct: jup.minReversalProfitPct,
     reentryBlockPct: jup.reentryBlockPct,
     reentryBlockMinutes: jup.reentryBlockMinutes,
@@ -2629,6 +2706,26 @@ const newsCache = new Map<string, { timestamp: number; data: any }>();
 const NEWS_CACHE_TTL_MS = 15000; // Cache news feed for 15 seconds
 
 const predictCache = new Map<string, { timestamp: number; data: any }>();
+
+// Daily trend (htfAllowsEntry) for the live daemon — one 1d fetch per token, cached 30 min (the
+// value only changes at the UTC day roll). Only COMPLETED days count: today's forming bar is
+// dropped so the filter sees the same thing the replay/backtest validated. Errors → null (fails open).
+const dailyTrendCache = new Map<string, { timestamp: number; data: DailyTrend | null }>();
+async function getDailyTrendCached(token: string): Promise<DailyTrend | null> {
+  const key = token.toUpperCase();
+  const hit = dailyTrendCache.get(key);
+  if (hit && Date.now() - hit.timestamp < 30 * 60 * 1000) return hit.data;
+  let data: DailyTrend | null = null;
+  try {
+    const chart = await chartResilient(`${key}-USD`, { period1: subDays(new Date(), 120), interval: "1d" }, { validateResult: false });
+    const bars = (chart.quotes || []).filter((q: any) => q && q.close > 0);
+    data = dailyTrendFromCloses(completedDailyCloses(bars, Date.now()));
+  } catch (e: any) {
+    console.warn(`[DailyTrend] ${key} daily fetch failed (filter fails open):`, e?.message || e);
+  }
+  dailyTrendCache.set(key, { timestamp: Date.now(), data });
+  return data;
+}
 const PREDICT_CACHE_TTL_MS = 15000; // Cache AI predictions for 15 seconds
 
 const macroCache = new Map<string, { timestamp: number; data: any }>();
@@ -3331,6 +3428,8 @@ Return JSON ONLY: { "rationale": "expert justification here", "suggestedOrder": 
         return ((e[i] - e[j]) / latest.close) * 100;
       })(),
       adx14: calculateADX(quotes, 14),
+      // Daily trend (htfAllowsEntry): EMA(HTF_EMA_LEN) of completed daily closes + its slope.
+      dailyTrend: await getDailyTrendCached(token),
     },
     strategyDetails: {
         sentimentWeight: strategyData.wSent,
@@ -3641,6 +3740,7 @@ export interface JupiterConfig {
   cumulativePnL: number;
   interval?: string;
   useRegimeFilter?: boolean; // 200-EMA primary-trend gate (default ON): only long above, short below.
+  useHtfFilter?: boolean; // daily-trend gate (default ON): no entry when price AND slope of the daily EMA both oppose the side.
   minReversalProfitPct?: number; // signal exit (reversal OR thesis-lapse to HOLD) only fires above this leveraged profit % (default 1.5; 0 = any profit).
   adoptOrphanPositions?: boolean; // adopt an untracked on-chain position into management (default ON; false if you trade this wallet manually).
   reentryBlockPct?: number; // block re-arming the same side within this % of a failed entry (default 0.6; 0 = off).
@@ -5226,6 +5326,44 @@ async function checkJupiterTradingAndState(forceTrigger: boolean = false) {
       }
     }
 
+    // Keeper-close detection (see findKeeperCloseFill): the on-chain TP/SL trigger fires on the
+    // first wick through the level, between our >=20-min ticks. If the tracked REAL position is gone
+    // on-chain, settle it HERE at the keeper's real fill/time instead of holding a ghost — so the
+    // journal row reconciles with its entry reason intact and the loss reaches the consecutive-loss
+    // breaker and the failed-entry re-arm guard. Confirmation: a same-side Decrease in history after
+    // entry, or the position missing on two consecutive ticks (an RPC hiccup that returns an empty
+    // list once never settles a live trade). A CLI failure skips the check entirely.
+    let keeperClose: { price: number; time: string; signature?: string } | null = null;
+    const tracked: any = config.activeTrade;
+    if (tracked && tracked.mode !== "PAPER" && config.privateKey && config.tradingMode === "REAL"
+        && Date.now() - new Date(tracked.entryTime).getTime() > 5 * 60 * 1000) {
+      try {
+        const posRes = await runJupCli(["perps", "positions", "--key", jupCliKeyName(config)]);
+        if (posRes && Array.isArray(posRes.positions)) {
+          const tok = String(tracked.token || managedToken).toUpperCase();
+          const live = findOnChainPosition(posRes.positions, tok);
+          if (live && String(live.side).toUpperCase() === tracked.side) {
+            tracked.missingOnChainTicks = 0;
+          } else {
+            tracked.missingOnChainTicks = (tracked.missingOnChainTicks || 0) + 1;
+            let fill: { price: number; time: string; signature?: string } | null = null;
+            try { fill = findKeeperCloseFill(tracked, await runJupPerpsHistory(jupCliKeyName(config), tok, 20)); } catch (e: any) {
+              console.warn("[Jupiter Daemon] Keeper-close history lookup failed:", e.message);
+            }
+            if (fill) keeperClose = fill;
+            else if (tracked.missingOnChainTicks >= 2) {
+              // No fill visible (history lag) but gone twice: settle at the stop it was protected by.
+              const px = Number(tracked.stopPrice) > 0 ? Number(tracked.stopPrice) : Number(pred.price);
+              keeperClose = { price: px, time: new Date().toISOString() };
+            }
+            if (!keeperClose) console.log(`[Jupiter Daemon] Tracked ${tracked.side} ${tok} not found on-chain (tick ${tracked.missingOnChainTicks}); confirming next tick.`);
+          }
+        }
+      } catch (e: any) {
+        console.warn("[Jupiter Daemon] Keeper-close position check failed (continuing):", e.message);
+      }
+    }
+
     let activeTrade = config.activeTrade || null;
     let lastTradePnL = config.lastTradePnL || 0;
     let cumulativePnL = config.cumulativePnL || 0;
@@ -5257,6 +5395,7 @@ async function checkJupiterTradingAndState(forceTrigger: boolean = false) {
     if (activeTrade) {
       let shouldClose = false;
       let closeReason = "";
+      if (keeperClose) exitPrice = keeperClose.price; // settle at the keeper's actual fill
 
       const entryPrice = activeTrade.entryPrice;
       const leverage = activeTrade.leverage || config.leverage || 5;
@@ -5271,7 +5410,11 @@ async function checkJupiterTradingAndState(forceTrigger: boolean = false) {
       // scale-out (50% at +1.5×ATR) + move stop to breakeven + ATR trailing stop + hard TP cap
       // (4×ATR). Falls back to the stored fixed TP/SL % only when ATR was unavailable at entry.
       const atrEntry = flooredAtr(activeTrade.atrAtEntry || 0, entryPrice);
-      if (atrEntry > 0) {
+      if (keeperClose) {
+        shouldClose = true;
+        const wasStop = activeTrade.side === "LONG" ? exitPrice < entryPrice : exitPrice > entryPrice;
+        closeReason = `On-chain ${wasStop ? "Stop Loss" : "Take Profit / Trailing Stop"} trigger filled by Jupiter keeper @ $${exitPrice.toFixed(2)} (between daemon ticks)`;
+      } else if (atrEntry > 0) {
         if (activeTrade.stopPrice === undefined) {
           activeTrade.stopPrice = activeTrade.side === "LONG" ? entryPrice - EXIT_SL_MULT * atrEntry : entryPrice + EXIT_SL_MULT * atrEntry;
         }
@@ -5411,7 +5554,7 @@ async function checkJupiterTradingAndState(forceTrigger: boolean = false) {
         }
 
         const closedId = Math.random().toString(36).substring(2, 9);
-        const exitTimeStr = new Date().toISOString();
+        const exitTimeStr = keeperClose ? keeperClose.time : new Date().toISOString();
         const durationText = calculateDurationStr(activeTrade.entryTime, exitTimeStr);
 
         const tpPct = activeTrade.takeProfitPct ?? (config.takeProfitPct || 4);
@@ -5438,6 +5581,7 @@ async function checkJupiterTradingAndState(forceTrigger: boolean = false) {
           exitMarket,
           token: activeTrade.token || String(config.token || "SOL").toUpperCase(),
           openSignature: activeTrade.openSignature,
+          ...(keeperClose && keeperClose.signature ? { closeSignature: keeperClose.signature } : {}),
           sentiment: activeTrade.sentiment !== undefined ? activeTrade.sentiment : pred.sentiment,
           technicalScore: activeTrade.technicalScore !== undefined ? activeTrade.technicalScore : (pred.strategyDetails?.technicalScore),
           news: activeTrade.news || pred.latestNews || pred.headlines?.map((h: any) => h.title || h) || [],
@@ -5457,7 +5601,9 @@ async function checkJupiterTradingAndState(forceTrigger: boolean = false) {
 
         try {
           // Execute REAL on-chain close
-          if (config.privateKey && closedTradeLog.mode !== "PAPER") {
+          if (keeperClose) {
+            console.log(`[Jupiter Perps] Position already closed on-chain by the keeper — no CLOSE to send.`);
+          } else if (config.privateKey && closedTradeLog.mode !== "PAPER") {
             console.log(`[Jupiter Perps] Executing onchain CLOSE on Jupiter Perps. Size: ${closedTradeLog.sizeInSol} ${closedTradeLog.token}`);
             const signature = await executeOnChainTradeServerSide("CLOSE", closedTradeLog.sizeInSol, { asset: closedTradeLog.token });
             if (signature) {
@@ -5664,6 +5810,19 @@ async function checkJupiterTradingAndState(forceTrigger: boolean = false) {
             config.error = `Regime filter: ${enterSide} entry suppressed — ${regimeNote}.`;
             console.log(`[Jupiter Daemon] ${config.error}`);
           }
+        }
+      }
+
+      // Daily-trend filter (htfAllowsEntry): block an entry only when price is below/above the
+      // daily EMA AND that EMA slopes against the side — the Oct–Nov 2026 counter-trend LONG losses
+      // in a 122 → 70 downtrend. Disable with useHtfFilter:false; forceTrigger bypasses it.
+      if (canEnter && (config as any).useHtfFilter !== false && !forceTrigger && (enterSide === "LONG" || enterSide === "SHORT")) {
+        const verdict = htfAllowsEntry(enterSide, pred.price, (pred as any).indicators?.dailyTrend);
+        if (!verdict.ok) {
+          canEnter = false;
+          regimeNote = verdict.why;
+          config.error = `Daily-trend filter: ${enterSide} entry suppressed — ${verdict.why}.`;
+          console.log(`[Jupiter Daemon] ${config.error}`);
         }
       }
 
@@ -6250,7 +6409,7 @@ app.post("/api/strategy/signal", handleGetStrategyOutput);
 
 app.post("/api/backtest", async (req, res) => {
   try {
-    const { token = "SOL", interval = "1h", lookbackDays = 7, weights, initialCapital = 10000, startDate, endDate, leverage = 3, takeProfitPct = 3.25, stopLossPct = 1.625, signalThreshold = 0.25, useRegimeFilter = true, useMacroFilter = true, meanReversionEnabled = false, minReversalProfitPct = 1.5 } = req.body;
+    const { token = "SOL", interval = "1h", lookbackDays = 7, weights, initialCapital = 10000, startDate, endDate, leverage = 3, takeProfitPct = 3.25, stopLossPct = 1.625, signalThreshold = 0.25, useRegimeFilter = true, useMacroFilter = true, meanReversionEnabled = false, minReversalProfitPct = 1.5, useHtfFilter = true } = req.body;
     const sigThreshold = Math.max(0, Number(signalThreshold) || 0.08);
     const symbol = `${token.toUpperCase()}-USD`;
     
@@ -6388,8 +6547,12 @@ app.post("/api/backtest", async (req, res) => {
         const tickEma200SlopePct = slopeIdx >= 0 && ema200List[slopeIdx] && tickClose
           ? ((tickEma200 - ema200List[slopeIdx]) / tickClose) * 100
           : undefined;
-        const regimeUp = !useRegimeFilter || regimeAllowsEntry("LONG", tickClose, tickEma200, tickEma200SlopePct).ok;
-        const regimeDn = !useRegimeFilter || regimeAllowsEntry("SHORT", tickClose, tickEma200, tickEma200SlopePct).ok;
+        // Daily-trend filter (same htfAllowsEntry as live), from this run's own bars aggregated to
+        // completed UTC days before the tick — short lookbacks (< HTF_EMA_LEN+HTF_SLOPE_BARS days)
+        // have no daily trend and pass, exactly like a live daily-data outage.
+        const tickTrend = useHtfFilter ? dailyTrendFromCloses(completedDailyCloses(quotes.slice(0, tickIdx + 1), new Date(quotes[tickIdx]?.date ?? dates[tickIdx]).getTime())) : null;
+        const regimeUp = (!useRegimeFilter || regimeAllowsEntry("LONG", tickClose, tickEma200, tickEma200SlopePct).ok) && htfAllowsEntry("LONG", tickClose, tickTrend).ok;
+        const regimeDn = (!useRegimeFilter || regimeAllowsEntry("SHORT", tickClose, tickEma200, tickEma200SlopePct).ok) && htfAllowsEntry("SHORT", tickClose, tickTrend).ok;
         if (fScore > sigThreshold && regimeUp) {
             pSide = "LONG"; aRec = cRsi < 30 ? "Long Buy (Oversold)" : "Long Buy"; trnd = "UP";
         } else if (fScore < -sigThreshold && regimeDn) {
@@ -7990,7 +8153,53 @@ function resetStatsOnFreshDeploy() {
   }
 }
 
+// ─────────────────────────── Release announcement ───────────────────────────
+// On the first boot under a new version, post what changed to the same Telegram chat the trade
+// alerts use (same enabled flag + credentials). Deduped by telegramConfig.lastAnnouncedVersion so
+// a crash-restart of the same build doesn't re-post. Legacy Markdown: keep `_` out of the text.
+const RELEASE_NOTES: Record<string, string> = {
+  "2.1.0":
+    `*What changed* (from the Oct–Nov 2026 trade review)\n\n` +
+    `*1. Daily-trend filter (new entry gate)*\n` +
+    `No entry when price is on the wrong side of the DAILY EMA14 AND that EMA slopes against the trade. ` +
+    `The old 200-EMA check only saw the 7-day hourly window, so 1–2 day bounces inside the 122 → 70 downtrend looked "aligned". ` +
+    `Every LONG after Oct 7 but one lost.\n` +
+    `Would have blocked:\n` +
+    `• LONG 10-28 22:14 @ 102.42 → −3.49%\n` +
+    `• LONG 11-05 09:34 @ 96.53 → −4.14%\n` +
+    `• LONG 11-23 17:35 @ 74.02 → −7.08%\n` +
+    `• LONG 11-26 05:55 @ 70.96 → −4.61%\n` +
+    `• (Sep) SHORT 09-28 −4.46%, 09-29 −4.50%\n` +
+    `Cost: it also blocks a few winners (e.g. LONG 11-05 04:14 +2.95%). Since Aug: 8 losers blocked (−30.8%) vs 3 winners (+8.3%).\n` +
+    `Replay Mar–Nov (wick stops, fees, borrow): PF 1.01 → 1.24, max drawdown −$3.39 → −$1.93; better in every window incl. Jun–Jul winners (PF 2.40 → 3.72).\n\n` +
+    `*2. Keeper-closed positions are now detected*\n` +
+    `Jupiter's keeper fires the on-chain SL on a wick between our 20-min checks. The bot kept "holding" a closed position, so the loss never hit the loss-streak breaker or the same-level re-entry guard, and the journal showed it as a generic "composite conviction bias … Stop-loss limit triggered" row. ` +
+    `Affected: 10-02, 10-27, 10-28, 10-29, 10-30, 11-05, 11-23, 11-26 (8 of 13 Oct–Nov losses). ` +
+    `Now settled at the keeper's real fill, with the real entry reason and an "On-chain Stop Loss trigger filled by Jupiter keeper" exit.\n\n` +
+    `*Unchanged on purpose:* stop width, partial/trail, thesis-lapse banking, time-stop. Every tested variant helped one window and hurt the Jun–Jul winners.\n` +
+    `*Not fixed:* with-trend SHORTs that reverse (10-30 −5.67%, 11-01 −2.77%, 11-13 −4.94%) are still taken. No filter separated them from the winning shorts.`,
+};
+async function announceReleaseIfNew(): Promise<void> {
+  try {
+    const notes = RELEASE_NOTES[APP_VERSION.version];
+    if (!notes) return;
+    const tg: any = loadTelegramConfig();
+    if (tg.lastAnnouncedVersion === APP_VERSION.version) return;
+    const secrets = getTelegramSecrets();
+    const botToken = secrets.botToken || tg.botToken;
+    const chatId = secrets.chatId || tg.chatId;
+    if (!tg.enabled || !botToken || !chatId) return;
+    await sendTelegramMessage(botToken, chatId, `🚀 *Cortex Alpha deployed: ${APP_VERSION.display}*\n\n${notes}`);
+    tg.lastAnnouncedVersion = APP_VERSION.version;
+    saveTelegramConfig(tg);
+    console.log(`[Release] Announced ${APP_VERSION.display} to Telegram.`);
+  } catch (e: any) {
+    console.error("[Release] Telegram release announcement failed:", e?.message || e);
+  }
+}
+
 async function startServer() {
+  setTimeout(() => { announceReleaseIfNew(); }, 15000);
   resetStatsOnFreshDeploy();
   syncJupCliKeyFromEnv();
   setTimeout(() => {

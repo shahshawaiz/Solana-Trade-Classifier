@@ -99,6 +99,18 @@ is blocked even if price is momentarily above it: price crossing a falling EMA o
 not an uptrend (that exact false-positive produced the 2026-07-09 −1.98% long). A flat/ambiguous
 slope blocks nothing. Toggle with `useRegimeFilter` (default ON).
 
+### 3.2b Daily-trend filter (`htfAllowsEntry`, v2.1.0)
+The 200-EMA above is computed on the live 7-day 1h window, so it is effectively a ~1-week mean; a
+1–2 day bounce inside a multi-week trend crosses it and reads as "aligned". Entries are therefore
+also checked against the **daily** trend: blocked only when price is on the wrong side of the daily
+EMA(`HTF_EMA_LEN`, 14) of completed UTC days **and** that EMA slopes against the side over the last
+`HTF_SLOPE_BARS` (3) days. One disagreement alone passes, so early-trend entries and pullbacks still trade. No daily
+data means the filter passes (fails open). Toggle with `useHtfFilter` (default ON); also applied in `/api/backtest`.
+It was added after the Oct–Nov 2026 review: SOL fell 122 → 70, and every LONG after Oct 7 but one lost
+(10-28, 11-05 09:34, 11-23, 11-26). Live-parity replay (Mar–Nov 2026, wick-triggered stops, fees and
+borrow): PF 1.01 → 1.24, max drawdown −$3.39 → −$1.93, and better in all four windows. On the actual
+journal since August it blocks 8 losers (−30.8%) and 3 winners (+8.3%).
+
 ### 3.3 Chop Zone guard
 If RSI is in the neutral 40–60 band **and** the fast/slow MAs squeeze (spread < 0.30%), force HOLD —
 avoids sideways fakeouts. Skipped on a catalyst overrule.
@@ -172,6 +184,13 @@ Volatility-adaptive, **shared** by the live daemon and the benchmark. All levels
 
 **Intuition:** take half off the table at +1.5×ATR (locks profit, removes downside risk by moving the
 stop to breakeven), then let the remaining half run behind a 2×ATR trailing stop up to a 4×ATR cap.
+
+**Keeper-closed positions (v2.1.0):** the on-chain TP/SL trigger sits at the same level as the
+software stop but fires on the first wick, between daemon ticks. Each tick, the daemon confirms the
+tracked REAL position still exists on-chain. If it's gone (confirmed by a same-side Decrease in
+`jup perps history`, or by it being missing on two consecutive ticks), the trade is settled at the
+keeper's fill price and time. That keeps the journal row reconciled with its entry reason, and feeds
+the loss to the circuit breaker and the failed-entry guard (`findKeeperCloseFill`).
 
 Two additional exits live in the callers:
 
