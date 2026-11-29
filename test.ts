@@ -31,6 +31,7 @@ const {
   completedDailyCloses,
   htfAllowsEntry,
   findKeeperCloseFill,
+  findLatestOpenFill,
   HTF_EMA_LEN,
   HTF_SLOPE_BARS,
   buildTradesFromJupHistory,
@@ -532,6 +533,19 @@ describe("Keeper-close detection (findKeeperCloseFill)", () => {
     assert.strictEqual(f!.signature, "s-2026-11-26T15:08:34.000Z");
   });
 
+  it("adoption uses the real on-chain open (latest same-side Increase) so the journal row reconciles", () => {
+    const rows = [
+      row("2026-11-28T13:15:10.000Z", "short", "Increase", 70.71),
+      row("2026-11-28T13:55:09.000Z", "short", "Decrease", 70.24),
+      row("2026-11-28T15:55:11.000Z", "short", "Increase", 70.56),
+      row("2026-11-26T05:55:08.000Z", "long", "Increase", 70.96),
+    ];
+    const o = findLatestOpenFill("SHORT", rows);
+    assert.strictEqual(o!.time, "2026-11-28T15:55:11.000Z");
+    assert.strictEqual(o!.price, 70.56);
+    assert.strictEqual(findLatestOpenFill("SHORT", []), null);
+  });
+
   it("ignores Decreases from before this entry, the other side, or none at all", () => {
     assert.strictEqual(findKeeperCloseFill(trade, [row("2026-11-23T21:43:35.000Z", "long", "Decrease", 72.31)]), null);
     assert.strictEqual(findKeeperCloseFill(trade, [row("2026-11-26T15:08:34.000Z", "short", "Decrease", 69.93)]), null);
@@ -591,8 +605,8 @@ describe("Trade journal seed (seed/trade-journal-seed.csv)", () => {
 
   it("imports every seed row as a verified REAL journal trade with unique ids", () => {
     const rows = journalRowsFromSeedCsv(seedText);
-    assert.strictEqual(rows.length, 86);
-    assert.strictEqual(new Set(rows.map((r: any) => r.id)).size, 86);
+    assert.strictEqual(rows.length, 112);
+    assert.strictEqual(new Set(rows.map((r: any) => r.id)).size, 112);
     for (const r of rows) {
       assert.ok(r.id.startsWith("csv-"), "seed ids must not use the 'seed-' prefix the backfill deletes");
       assert.strictEqual(r.mode, "REAL");
@@ -600,10 +614,14 @@ describe("Trade journal seed (seed/trade-journal-seed.csv)", () => {
       assert.strictEqual(typeof r.realizedPnlUsd, "number");
     }
     const newest = rows[0];
-    assert.strictEqual(newest.side, "LONG");
+    // Newest = the v2.1.0 keeper-closed SHORT (restored detail rows Sep 26 – Nov 29 2026).
+    assert.strictEqual(newest.side, "SHORT");
     assert.strictEqual(newest.leverage, 3);
-    assert.strictEqual(newest.version, "2.0.0");
+    assert.strictEqual(newest.version, "2.1.0");
+    assert.ok(newest.closeReason.includes("Jupiter keeper"));
     assert.ok(newest.news.length > 1);
+    // Keeper-closed rows carry the ON-CHAIN fill time so the backfill dedupes them (2-min window).
+    assert.ok(rows.some((r: any) => r.exitTime === "2026-11-13T13:32:02.000Z" && r.closeReason.startsWith("Stop Loss")));
     const gates = rows.find((r: any) => r.exitTime === "2026-09-06T09:17:22.305Z");
     assert.ok(gates.news.some((n: string) => n.includes('"Pure Mania-Driven Asset."')));
   });
@@ -619,13 +637,13 @@ describe("Trade journal seed (seed/trade-journal-seed.csv)", () => {
   it("merges idempotently and skips trades the store already holds", () => {
     const seed = journalRowsFromSeedCsv(seedText);
     const first = mergeJournalSeed([], seed);
-    assert.strictEqual(first.added, 86);
+    assert.strictEqual(first.added, 112);
     const again = mergeJournalSeed(first.store, seed);
     assert.strictEqual(again.added, 0);
     // An on-chain backfilled copy of the newest trade (exit 30s apart) must suppress its seed row.
     const onChain = { id: "jup-abc", source: "Auto-Trade (Jupiter)", side: "LONG", token: "SOL", exitTime: "2026-09-25T14:26:43.000Z" };
     const withChain = mergeJournalSeed([onChain], seed);
-    assert.strictEqual(withChain.added, 85);
+    assert.strictEqual(withChain.added, 111);
   });
 });
 

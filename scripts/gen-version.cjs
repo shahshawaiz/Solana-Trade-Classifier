@@ -32,7 +32,9 @@ const commit = (git("rev-parse --short HEAD", "") || envSha.slice(0, 7)) || "unk
 const branch = git("rev-parse --abbrev-ref HEAD", process.env.RAILWAY_GIT_BRANCH || "");
 const dirty = git("status --porcelain", "").length > 0;
 
-const version = `${major}.${minor}.${count}`;
+// No git history (Railway `railway up` excludes .git) → count is 0 and every build would claim
+// <major>.<minor>.0; use package.json's own version instead so a release is identifiable.
+const version = count !== "0" ? `${major}.${minor}.${count}` : (pkg.version || `${major}.${minor}.0`);
 const display = `v${version} (${commit})${dirty ? "*" : ""}`;
 
 const info = {

@@ -575,6 +575,24 @@ export function findKeeperCloseFill(trade: { side: string; entryTime: string }, 
   return { price: Number(best.priceUsd), time: new Date(best.time).toISOString(), signature: best.signature };
 }
 
+// Adopted positions used entryTime = adoption time, so reconcileJournalTrades (±10 min on the
+// entry leg) could never match them to their on-chain open and the journal hid the row — the
+// 2026-11-28 15:55 SHORT @ 70.56 (+$0.20, adopted after the v2.1.0 deploy) vanished this way.
+// Returns the latest same-side Increase — the open leg of the position being adopted (only one
+// position is ever open). Its time also makes the stagnation time-stop count from the real open.
+export function findLatestOpenFill(side: string, historyRows: any[]): { price: number; time: string; signature?: string } | null {
+  const sd = String(side || "").toUpperCase();
+  let best: any = null;
+  for (const r of historyRows || []) {
+    if (!r || r.action !== "Increase" || String(r.side || "").toUpperCase() !== sd) continue;
+    const t = new Date(r.time).getTime();
+    if (!Number.isFinite(t)) continue;
+    if (!best || t > new Date(best.time).getTime()) best = r;
+  }
+  if (!best || !(Number(best.priceUsd) > 0)) return null;
+  return { price: Number(best.priceUsd), time: new Date(best.time).toISOString(), signature: best.signature };
+}
+
 // Minimum daemon sync (check-loop) cadence in minutes. Sub-20m polling re-marked open
 // positions against every wiggle of the tape and, combined with tight ATR stops, produced
 // the ~10–20 min stop-out churn seen on-chain. All frequency inputs (config file, API,
@@ -5315,6 +5333,13 @@ async function checkJupiterTradingAndState(forceTrigger: boolean = false) {
             version: APP_VERSION.version,
           });
           if (adopted) {
+            // Stamp the REAL on-chain open time/signature so the journal row reconciles.
+            try {
+              const open = findLatestOpenFill(adopted.side, await runJupPerpsHistory(jupCliKeyName(config), tok, 20));
+              if (open) { adopted.entryTime = open.time; adopted.openSignature = open.signature; }
+            } catch (e: any) {
+              console.warn("[Jupiter Daemon] Adopt: on-chain open lookup failed (journal row may not reconcile):", e.message);
+            }
             config.activeTrade = adopted;
             addAuditLog(config, `ADOPT ${adopted.side} ${tok} @ $${adopted.entryPrice.toFixed(2)} — on-chain position ${orphan.positionPubkey || "?"} was untracked; now managed by the shared exit engine.`, "trade");
             console.log(`[Jupiter Daemon] Adopted orphaned on-chain ${adopted.side} ${tok} position ${orphan.positionPubkey}.`);
@@ -8158,6 +8183,19 @@ function resetStatsOnFreshDeploy() {
 // alerts use (same enabled flag + credentials). Deduped by telegramConfig.lastAnnouncedVersion so
 // a crash-restart of the same build doesn't re-post. Legacy Markdown: keep `_` out of the text.
 const RELEASE_NOTES: Record<string, string> = {
+  "2.1.1":
+    `*Review of the 2 losses since v2.1.0*\n` +
+    `• SHORT 11-28 22:19 @ 70.36 → −3.01%: SOL sat in a flat 70.07–70.84 box for 9h, and one wick to 71.22 hit the stop at 71.02. An hour later SOL was at 69.30, so the short was right but the stop got wicked.\n` +
+    `• SHORT 11-29 11:19 @ 69.77 → −3.23%: entered while the candle was bouncing hard off 69.12. Price ran to 72.11.\n` +
+    `Both passed every gate (ADX 32–38 left over from the crash, with the daily trend). The v2.1.0 keeper detection worked: both were logged with their real reason and fill.\n\n` +
+    `*Strategy unchanged, on purpose.* Tested and rejected:\n` +
+    `• Block entries into a candle moving against the trade: on your real trades it blocks 13 winners with 13 losers (intrabar) or 8 winners with 6 losers (closed candle), and it misses the 11:19 loss.\n` +
+    `• 12h-progress filter: would have skipped the 22:19 trade, but it cuts Jun–Jul profit by ~40%.\n` +
+    `• Loss cooldown and chop (ER) filters: no effect, or worse.\n` +
+    `These two are normal stop-outs for this strategy, not a new bug.\n\n` +
+    `*Fixes*\n` +
+    `• Adopted positions now keep their real on-chain open time. The 11-28 15:55 SHORT @ 70.56 (+$0.20) went missing from the journal for this reason.\n` +
+    `• Journal restored: the v2.1.0 deploy wiped the detailed Oct–Nov rows (entry reasons, leverage, exits), which came back only as generic on-chain rows. They're back from the seed, with keeper-closed exits at their real fill time.`,
   "2.1.0":
     `*What changed* (from the Oct–Nov 2026 trade review)\n\n` +
     `*1. Daily-trend filter (new entry gate)*\n` +
